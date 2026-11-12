@@ -70,6 +70,8 @@ workspace:
       path: "../gopurs-integers"
     lazy:
       path: "../gopurs-lazy"
+    node-buffer:
+      path: "../gopurs-node-buffer"
     node-event-emitter:
       path: "../gopurs-node-event-emitter"
     now:
