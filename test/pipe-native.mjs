@@ -41,13 +41,16 @@ function copyRuntimeFile(runtimeGo, destDir) {
 
 function dirHasUnprunedRuntime(dir) {
   if (!existsSync(dir)) return false;
+  let combined = "";
   for (const name of readdirSync(dir)) {
     if (!name.endsWith(".go") || name.endsWith("_test.go")) continue;
-    if (readFileSync(join(dir, name), "utf8").includes("func UncurriedApp8(")) {
-      return true;
-    }
+    combined += readFileSync(join(dir, name), "utf8");
   }
-  return false;
+  return (
+    combined.includes("func UncurriedApp8(") &&
+    combined.includes("func RecordGet(") &&
+    combined.includes("func RecordDict1(")
+  );
 }
 
 function resolveGopursBin() {
