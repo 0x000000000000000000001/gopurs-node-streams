@@ -1,62 +1,82 @@
 name: CI
+
 on:
   push:
-    branches: [master]
+    branches: [main, master]
   pull_request:
-    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
+
 jobs:
-  linux:
+  test:
+    name: Build and test (gopurs)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
-          node-version: 24.8.0
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version: 1.25.1
-          cache: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: 0x000000000000000000001/gopurs
-          ref: 9482d14dc34feb9f7f78c5a4547de847a6a7a007
-          path: .ci-gopurs-runtime
-          sparse-checkout: runtime
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: 0x000000000000000000001/gopurs-node-event-emitter
-          ref: be06532c41d348cede5a185b2c32faab2009caa0
-          path: .ci-libraries/gopurs-node-event-emitter
-          sparse-checkout: src
-      - name: Check native pipe behavior
-        run: node test/pipe-native.mjs
-        env:
-          GOPURS_ROOT: ${{ github.workspace }}/.ci-gopurs-runtime
-          GOPURS_LIBRARY_ROOT: ${{ github.workspace }}/.ci-libraries
-          GOPURS_NATIVE_TEST_RACE: '1'
-      - name: Install pinned JavaScript toolchain
-        run: npm install --global purescript@0.15.16 spago@0.93.45 purs-tidy@0.11.1
-      - name: Select upstream JavaScript dependencies
-        # Go sibling overrides contain native-only FFI; the JS check uses the
-        # same declared dependencies and pinned registry set without overrides.
+          go-version: stable
+
+      - name: Check Go formatting
         run: |
-          node --input-type=module <<'JS'
-          import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-          const parts = readFileSync('spago.go.yaml', 'utf8').split('  extraPackages:');
-          if (parts.length !== 2) throw new Error('Expected one Go override section');
-          rmSync('spago.yaml');
-          rmSync('spago.lock');
-          writeFileSync('spago.yaml', parts[0]);
-          JS
-      - name: Run JavaScript tests
+          unformatted=$(gofmt -l src test 2>/dev/null || true)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install PureScript and Spago
+        run: npm install -g purescript@0.15.15 spago@1.0.3
+
+      - name: Install gopurs
         run: |
-          spago test
-          spago test --main Test.Main1
-          spago test --main Test.Main2
-          spago test --main Test.Main3 -- <(head --bytes 1000000 /dev/zero)
-          spago test --main Test.Main4
-      - name: Check formatting
-        run: purs-tidy check src test
+          curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/gopurs/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/gopurs" --version
+
+      - name: Fetch sibling gopurs-* dependencies
+        run: |
+          python3 - <<'EOF'
+          import os, re, subprocess
+          org = "https://github.com/0x000000000000000000001"
+          parent = os.path.dirname(os.getcwd())
+          seen = {os.path.basename(os.getcwd())}
+          queue = [os.getcwd()]
+          while queue:
+              cur = queue.pop(0)
+              cfg = os.path.join(cur, "spago.yaml")
+              if not os.path.isfile(cfg):
+                  continue
+              text = open(cfg, "r", encoding="utf-8").read()
+              for m in re.finditer(r'path:\s*["\']?\.\./(gopurs-[a-z0-9-]+)["\']?', text):
+                  dep = m.group(1)
+                  if dep in seen:
+                      continue
+                  seen.add(dep)
+                  dest = os.path.join(parent, dep)
+                  if not os.path.isdir(dest):
+                      subprocess.run(["git", "clone", "--depth", "1", f"{org}/{dep}.git", dest], check=True)
+                  queue.append(dest)
+          EOF
+
+      - name: Run tests (Release)
+        run: ./bin/test
+
+      - name: Run tests (Dev)
+        run: ./bin/test --dev

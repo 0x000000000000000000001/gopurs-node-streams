@@ -1,14 +1,13 @@
-package Test_Main
-
+package maintest
 
 func newStreamMain() interface{} {
 	return Node_EventEmitter_NewImpl(nil)
 }
 
 func CreateGzip(_ interface{}) interface{} {
-    return newStreamMain()
+	return newStreamMain()
 }
 
 func CreateGunzip(_ interface{}) interface{} {
-    return newStreamMain()
+	return newStreamMain()
 }

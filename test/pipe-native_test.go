@@ -1,4 +1,4 @@
-package Node_EventEmitter
+package stream
 
 import (
 	"bytes"
@@ -22,24 +22,27 @@ func pipeEmitters(writer io.Writer) (gopurs_runtime.Value, gopurs_runtime.Value)
 	r.Any, w.Any = &pipeEventSource{}, writer
 	return gopurs_runtime.Box(r), gopurs_runtime.Box(w)
 }
+
 func pipeOn(emitter gopurs_runtime.Value, event string, callback func(gopurs_runtime.Value)) {
-	GopursUnsafeOn(emitter, event, gopurs_runtime.Func(func(value gopurs_runtime.Value) gopurs_runtime.Value {
+	streamExtractEmitter(emitter).On(event, gopurs_runtime.Func(func(value gopurs_runtime.Value) gopurs_runtime.Value {
 		callback(value)
 		return gopurs_runtime.Value{}
-	}), nil)
+	}))
 }
+
 func TestPipeEndFalseKeepsWriterOpen(t *testing.T) {
 	writer := &pipeWriterProbe{}
 	r, w := pipeEmitters(writer)
+	rEE := streamExtractEmitter(r)
 	finishes := 0
 	pipeOn(w, "finish", func(gopurs_runtime.Value) { finishes++ })
 	PipeCbImpl(r, w, gopurs_runtime.RecordDict1("end", gopurs_runtime.Bool(false)))
-	GopursUnsafeEmitFn2(r, "data", gopurs_runtime.Str("text chunk"), nil)
-	GopursUnsafeEmitFn1(r, "end", nil)
+	rEE.Emit("data", gopurs_runtime.Str("text chunk"))
+	rEE.Emit("end")
 	if writer.String() != "text chunk" || writer.closed != 0 || finishes != 0 {
 		t.Fatalf("body=%q closes=%d finishes=%d", writer.String(), writer.closed, finishes)
 	}
-	if n := ListenerCountImpl(r, "data", nil).(int64); n != 0 {
+	if n := rEE.ListenerCount("data"); n != 0 {
 		t.Fatalf("pipe retained %d data listeners", n)
 	}
 }
@@ -60,6 +63,7 @@ func (w *pipeFailingWriter) Write(p []byte) (int, error) {
 	}
 	return 0, errors.New("destination write failure")
 }
+
 func (w *pipeFailingWriter) Close() error {
 	w.closes++
 	if w.closeError {
@@ -67,17 +71,20 @@ func (w *pipeFailingWriter) Close() error {
 	}
 	return nil
 }
+
 func TestPipeWriteShortWriteAndCloseErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		writer pipeFailingWriter
 	}{
-		{name: "write"}, {name: "short", writer: pipeFailingWriter{short: true}},
+		{name: "write"},
+		{name: "short", writer: pipeFailingWriter{short: true}},
 		{name: "close", writer: pipeFailingWriter{closeError: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writer := tc.writer
 			r, w := pipeEmitters(&writer)
+			rEE := streamExtractEmitter(r)
 			failures, finishes := 0, 0
 			pipeOn(w, "error", func(v gopurs_runtime.Value) {
 				failures++
@@ -87,27 +94,29 @@ func TestPipeWriteShortWriteAndCloseErrors(t *testing.T) {
 			})
 			pipeOn(w, "finish", func(gopurs_runtime.Value) { finishes++ })
 			PipeImpl(r, w)
-			GopursUnsafeEmitFn2(r, "data", gopurs_runtime.Box([]byte("bytes")), nil)
-			GopursUnsafeEmitFn1(r, "end", nil)
-			GopursUnsafeEmitFn2(r, "data", gopurs_runtime.Box([]byte("must be detached")), nil)
+			rEE.Emit("data", gopurs_runtime.Box([]byte("bytes")))
+			rEE.Emit("end")
+			rEE.Emit("data", gopurs_runtime.Box([]byte("must be detached")))
 			if failures != 1 || finishes != 0 || writer.writes != 1 {
 				t.Fatalf("errors=%d finish=%d writes=%d", failures, finishes, writer.writes)
 			}
-			if n := ListenerCountImpl(r, "data", nil).(int64); n != 0 {
+			if n := rEE.ListenerCount("data"); n != 0 {
 				t.Error("data listener leaked")
 			}
 		})
 	}
 }
+
 func TestPipeSourceErrorDoesNotFinishOrCloseDestination(t *testing.T) {
 	writer := &pipeWriterProbe{}
 	r, w := pipeEmitters(writer)
+	rEE := streamExtractEmitter(r)
 	failures, finishes := 0, 0
 	pipeOn(r, "error", func(gopurs_runtime.Value) { failures++ })
 	pipeOn(w, "finish", func(gopurs_runtime.Value) { finishes++ })
 	PipeImpl(r, w)
-	GopursUnsafeEmitFn2(r, "error", gopurs_runtime.Box(errors.New("source failed")), nil)
-	GopursUnsafeEmitFn1(r, "end", nil)
+	rEE.Emit("error", gopurs_runtime.Box(errors.New("source failed")))
+	rEE.Emit("end")
 	if failures != 1 || finishes != 0 || writer.closed != 0 {
 		t.Fatalf("errors=%d finishes=%d closes=%d", failures, finishes, writer.closed)
 	}
@@ -128,20 +137,23 @@ func (w *pipeBlockedErrorWriter) Write([]byte) (int, error) {
 	<-w.release
 	return 0, errors.New("write failed while end was waiting")
 }
+
 func (w *pipeBlockedErrorWriter) Close() error { w.closed++; return nil }
+
 func TestPipeConcurrentEndCannotHideWriteFailure(t *testing.T) {
 	writer := &pipeBlockedErrorWriter{started: make(chan struct{}), release: make(chan struct{})}
 	r, w := pipeEmitters(writer)
+	rEE := streamExtractEmitter(r)
 	finishes, failures := 0, 0
 	pipeOn(w, "finish", func(gopurs_runtime.Value) { finishes++ })
 	pipeOn(w, "error", func(gopurs_runtime.Value) { failures++ })
 	PipeImpl(r, w)
 	var group sync.WaitGroup
 	group.Add(2)
-	go func() { defer group.Done(); GopursUnsafeEmitFn2(r, "data", gopurs_runtime.Box([]byte("data")), nil) }()
+	go func() { defer group.Done(); rEE.Emit("data", gopurs_runtime.Box([]byte("data"))) }()
 	<-writer.started
 	ending := make(chan struct{})
-	go func() { defer group.Done(); close(ending); GopursUnsafeEmitFn1(r, "end", nil) }()
+	go func() { defer group.Done(); close(ending); rEE.Emit("end") }()
 	<-ending
 	time.Sleep(2 * time.Millisecond)
 	close(writer.release)
@@ -156,7 +168,9 @@ type pipeBrokenReader struct{}
 func (*pipeBrokenReader) Read(p []byte) (int, error) {
 	return copy(p, []byte("partial")), errors.New("reader failed")
 }
+
 func (*pipeBrokenReader) Close() error { return nil }
+
 func TestNativePipeReadAndOpenErrors(t *testing.T) {
 	for _, name := range []string{"read", "open-source", "open-destination"} {
 		t.Run(name, func(t *testing.T) {
@@ -209,15 +223,17 @@ func TestNativePipeReadAndOpenErrors(t *testing.T) {
 }
 
 func (w *pipeHalfCloser) CloseWrite() error { w.halfClosed++; return nil }
+
 func TestPipeHalfClosesDuplexDestination(t *testing.T) {
 	writer := &pipeHalfCloser{}
 	r, w := pipeEmitters(writer)
 	PipeImpl(r, w)
-	GopursUnsafeEmitFn1(r, "end", nil)
+	streamExtractEmitter(r).Emit("end")
 	if writer.halfClosed != 1 || writer.closed != 0 {
 		t.Fatalf("half=%d full=%d", writer.halfClosed, writer.closed)
 	}
 }
+
 func TestPipeDoesNotUseHistoricalFixturePaths(t *testing.T) {
 	// The old implementation wrote these paths regardless of its arguments.
 	if err := os.MkdirAll("test", 0700); err != nil {
@@ -230,9 +246,10 @@ func TestPipeDoesNotUseHistoricalFixturePaths(t *testing.T) {
 	os.WriteFile("tmp/Streams.purs", []byte("keep unrelated destination"), 0600)
 	writer := &pipeWriterProbe{}
 	r, w := pipeEmitters(writer)
+	rEE := streamExtractEmitter(r)
 	PipeImpl(r, w)
-	GopursUnsafeEmitFn2(r, "data", gopurs_runtime.Box([]byte("real source")), nil)
-	GopursUnsafeEmitFn1(r, "end", nil)
+	rEE.Emit("data", gopurs_runtime.Box([]byte("real source")))
+	rEE.Emit("end")
 	untouched, err := os.ReadFile("tmp/Streams.purs")
 	if err != nil {
 		t.Fatal(err)
@@ -241,6 +258,7 @@ func TestPipeDoesNotUseHistoricalFixturePaths(t *testing.T) {
 		t.Fatal("pipe used unrelated fixture paths")
 	}
 }
+
 func TestNativeFilePipeCopiesMultipleChunksAndEmptyFile(t *testing.T) {
 	for _, size := range []int{0, 131079} {
 		data := make([]byte, size)
@@ -296,22 +314,25 @@ func TestNativeFilePipeCopiesMultipleChunksAndEmptyFile(t *testing.T) {
 		}
 	}
 }
+
 func TestPipeConcurrentEndOnlyFinishesOnce(t *testing.T) {
 	writer := &pipeWriterProbe{}
 	r, w := pipeEmitters(writer)
+	rEE := streamExtractEmitter(r)
 	finishes := 0
 	pipeOn(w, "finish", func(gopurs_runtime.Value) { finishes++ })
 	PipeImpl(r, w)
 	var group sync.WaitGroup
 	for i := 0; i < 16; i++ {
 		group.Add(1)
-		go func() { defer group.Done(); GopursUnsafeEmitFn1(r, "end", nil) }()
+		go func() { defer group.Done(); rEE.Emit("end") }()
 	}
 	group.Wait()
 	if finishes != 1 || writer.closed != 1 {
 		t.Fatalf("finishes=%d closes=%d", finishes, writer.closed)
 	}
 }
+
 func (w *pipeWriterProbe) Close() error { w.closed++; return nil }
 
 // Net/HTTPS already have producers. Pipe must subscribe, not start a competing read.
@@ -327,19 +348,19 @@ func TestPipeTransfersActualEventChunks(t *testing.T) {
 	destination.Any = writer
 	r, w := gopurs_runtime.Box(source), gopurs_runtime.Box(destination)
 	finished := 0
-	GopursUnsafeOn(w, "finish", gopurs_runtime.Func(func(_ gopurs_runtime.Value) gopurs_runtime.Value {
+	destination.On("finish", gopurs_runtime.Func(func(_ gopurs_runtime.Value) gopurs_runtime.Value {
 		finished++
 		if writer.closed != 1 {
 			t.Error("finish preceded writer close")
 		}
 		return gopurs_runtime.Value{}
-	}), nil)
+	}))
 	PipeImpl(r, w)
 	chunks := [][]byte{{0, 255, 10}, []byte("arbitrary pipe payload")}
 	for _, chunk := range chunks {
-		GopursUnsafeEmitFn2(r, "data", gopurs_runtime.Box(chunk), nil)
+		source.Emit("data", gopurs_runtime.Box(chunk))
 	}
-	GopursUnsafeEmitFn1(r, "end", nil)
+	source.Emit("end")
 	want := bytes.Join(chunks, nil)
 	if !bytes.Equal(writer.Bytes(), want) {
 		t.Fatalf("pipe copied %q, want arbitrary source %q", writer.Bytes(), want)

@@ -1,5 +1,4 @@
-package Test_Main4
-
+package main4test
 
 func newStreamMain4() interface{} {
 	return Node_EventEmitter_NewImpl(nil)

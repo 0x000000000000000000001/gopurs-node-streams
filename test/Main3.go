@@ -1,5 +1,6 @@
-package Test_Main3
+package main3test
 
+// Uses gopurs_runtime to construct the boxed argv slice.
 import "gopurs/output/gopurs_runtime"
 
 func newStreamMain3() interface{} {
@@ -7,9 +8,9 @@ func newStreamMain3() interface{} {
 }
 
 func CreateReadStream(path interface{}) interface{} {
-    return func(_ interface{}) interface{} { return newStreamMain3() }
+	return func(_ interface{}) interface{} { return newStreamMain3() }
 }
 
 func Argv(_ interface{}) interface{} {
-    return []gopurs_runtime.Value{gopurs_runtime.Str("node"), gopurs_runtime.Str("script.js")}
+	return []gopurs_runtime.Value{gopurs_runtime.Str("node"), gopurs_runtime.Str("script.js")}
 }

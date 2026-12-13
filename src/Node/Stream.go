@@ -1,58 +1,76 @@
-package Node_Stream
+package stream
 
+// Uses gopurs_runtime for boxed stream callbacks, chunks, and pipe option records.
 import (
-    "gopurs/output/gopurs_runtime"
-    "os"
-    "io"
-    "fmt"
-    "sync"
+	"fmt"
+	"gopurs/output/gopurs_runtime"
+	"io"
+	"os"
+	"sync"
 )
 
 type MockStream struct {
-    Closed bool
-    Err    error
+	Closed bool
+	Err    error
 }
 
 func extractAny(val interface{}) any {
-    if v, ok := val.(gopurs_runtime.Value); ok {
-        if v.Type == gopurs_runtime.TypeAny {
-            return *(*any)(v.UnsafePtr)
-        }
-    }
-    return val
+	for {
+		v, ok := val.(gopurs_runtime.Value)
+		if !ok || v.Type != gopurs_runtime.TypeAny {
+			return val
+		}
+		val = v.PtrVal()
+	}
+}
+
+func streamExtractEmitter(val interface{}) *EventEmitter {
+	raw := extractAny(val)
+	if e, ok := raw.(*EventEmitter); ok {
+		return e
+	}
+	if e, ok := raw.(EventEmitterLike); ok {
+		return e.GetEventEmitter()
+	}
+	panic(fmt.Sprintf("Node.Stream: expected EventEmitter, got %T", raw))
 }
 
 func newStream() interface{} {
-    ee := Node_EventEmitter_NewImpl(nil).(*EventEmitter)
-    ee.Any = &MockStream{}
+	ee := Node_EventEmitter_NewImpl(nil).(*EventEmitter)
+	ee.Any = &MockStream{}
 	return ee
 }
 
 func ReadChunkImpl(useBuffer interface{}, useString interface{}, chunk interface{}) interface{} {
-    chunkVal := extractAny(chunk)
-    switch v := chunkVal.(type) {
-    case []byte:
-        return gopurs_runtime.Apply(useBuffer.(gopurs_runtime.Value), chunk.(gopurs_runtime.Value))
-    case string:
-        return gopurs_runtime.Apply(useString.(gopurs_runtime.Value), chunk.(gopurs_runtime.Value))
-    default:
-        panic(fmt.Sprintf("Node.Stream.readChunkImpl: Unrecognised chunk type; got: %T", v))
-    }
+	chunkVal := extractAny(chunk)
+	switch v := chunkVal.(type) {
+	case []byte:
+		return gopurs_runtime.Apply(useBuffer.(gopurs_runtime.Value), chunk.(gopurs_runtime.Value))
+	case string:
+		return gopurs_runtime.Apply(useString.(gopurs_runtime.Value), chunk.(gopurs_runtime.Value))
+	default:
+		panic(fmt.Sprintf("Node.Stream.readChunkImpl: Unrecognised chunk type; got: %T", v))
+	}
 }
-func ReadImpl(_ interface{}) interface{} { return nil }
+
+func ReadImpl(_ interface{}) interface{}                    { return nil }
 func ReadSizeImpl(_ interface{}, _ interface{}) interface{} { return nil }
-func SetEncodingImpl(_ interface{}, _ interface{}) interface{} { return nil }
-func ReadableImpl(_ interface{}) interface{} { return false }
-func ReadableEndedImpl(_ interface{}) interface{} { return false }
-func ReadableFlowingImpl(_ interface{}) interface{} { return false }
+func SetEncodingImpl(_ interface{}, _ interface{}) interface{} {
+	return nil
+}
+func ReadableImpl(_ interface{}) interface{}              { return false }
+func ReadableEndedImpl(_ interface{}) interface{}         { return false }
+func ReadableFlowingImpl(_ interface{}) interface{}       { return false }
 func ReadableHighWaterMarkImpl(_ interface{}) interface{} { return false }
-func ReadableLengthImpl(_ interface{}) interface{} { return false }
-func ResumeImpl(_ interface{}) interface{} { return nil }
-func PauseImpl(_ interface{}) interface{} { return nil }
-func IsPausedImpl(_ interface{}) interface{} { return false }
+func ReadableLengthImpl(_ interface{}) interface{}        { return false }
+func ResumeImpl(_ interface{}) interface{}                { return nil }
+func PauseImpl(_ interface{}) interface{}                 { return nil }
+func IsPausedImpl(_ interface{}) interface{}              { return false }
+
 func PipeImpl(readable interface{}, writable interface{}) interface{} {
 	return nativePipeStart(readable, writable, true)
 }
+
 func PipeCbImpl(readable interface{}, writable interface{}, options interface{}) interface{} {
 	end := gopurs_runtime.RecordGet(options.(gopurs_runtime.Value), "end")
 	return nativePipeStart(readable, writable, end.IntVal != 0)
@@ -60,6 +78,7 @@ func PipeCbImpl(readable interface{}, writable interface{}, options interface{})
 
 type nativePipe struct {
 	source, destination  gopurs_runtime.Value
+	sourceEE, destEE     *EventEmitter
 	writer               io.Writer
 	end                  bool
 	mu                   sync.Mutex
@@ -73,6 +92,7 @@ func (p *nativePipe) isActive() bool {
 	defer p.mu.Unlock()
 	return p.active
 }
+
 func (p *nativePipe) markStopped() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -80,22 +100,25 @@ func (p *nativePipe) markStopped() bool {
 	p.active = false
 	return wasActive
 }
+
 func (p *nativePipe) detach() {
-	Node_EventEmitter_GopursUnsafeOff(p.source, "data", p.data, nil)
-	Node_EventEmitter_GopursUnsafeOff(p.source, "end", p.ended, nil)
+	p.sourceEE.Off("data", p.data)
+	p.sourceEE.Off("end", p.ended)
 	for _, event := range []string{"error", "close"} {
-		Node_EventEmitter_GopursUnsafeOff(p.source, event, p.stopped, nil)
+		p.sourceEE.Off(event, p.stopped)
 	}
 	for _, event := range []string{"error", "close", "finish"} {
-		Node_EventEmitter_GopursUnsafeOff(p.destination, event, p.stopped, nil)
+		p.destEE.Off(event, p.stopped)
 	}
 }
+
 func (p *nativePipe) stop() {
 	if p.markStopped() {
 		p.detach()
-		Node_EventEmitter_GopursUnsafeEmitFn2(p.destination, "unpipe", p.source, nil)
+		p.destEE.Emit("unpipe", p.source)
 	}
 }
+
 func (p *nativePipe) write(chunk gopurs_runtime.Value) {
 	p.writeMu.Lock()
 	if !p.isActive() {
@@ -126,11 +149,12 @@ func (p *nativePipe) write(chunk gopurs_runtime.Value) {
 	if err != nil {
 		if stopped {
 			p.detach()
-			Node_EventEmitter_GopursUnsafeEmitFn2(p.destination, "unpipe", p.source, nil)
+			p.destEE.Emit("unpipe", p.source)
 		}
-		Node_EventEmitter_GopursUnsafeEmitFn2(p.destination, "error", gopurs_runtime.Box(err), nil)
+		p.destEE.Emit("error", gopurs_runtime.Box(err))
 	}
 }
+
 func (p *nativePipe) finish() {
 	p.writeMu.Lock()
 	if !p.markStopped() {
@@ -149,36 +173,55 @@ func (p *nativePipe) finish() {
 	p.writeMu.Unlock()
 	p.detach()
 	if err != nil {
-		Node_EventEmitter_GopursUnsafeEmitFn2(p.destination, "error", gopurs_runtime.Box(err), nil)
+		p.destEE.Emit("error", gopurs_runtime.Box(err))
 	} else if shouldEnd {
-		Node_EventEmitter_GopursUnsafeEmitFn1(p.destination, "finish", nil)
+		p.destEE.Emit("finish")
 	}
-	Node_EventEmitter_GopursUnsafeEmitFn2(p.destination, "unpipe", p.source, nil)
+	p.destEE.Emit("unpipe", p.source)
 }
+
 func nativePipeStart(readable interface{}, writable interface{}, end bool) interface{} {
 	source := readable.(gopurs_runtime.Value)
 	destination := writable.(gopurs_runtime.Value)
-	emitter := extractAny(destination).(*EventEmitter)
-	writer, ok := emitter.Any.(io.Writer)
+	sourceEE := streamExtractEmitter(source)
+	destEE := streamExtractEmitter(destination)
+	writer, ok := destEE.Any.(io.Writer)
 	if !ok {
-		Node_EventEmitter_GopursUnsafeEmitFn2(destination, "error", gopurs_runtime.Box(fmt.Errorf("Node.Stream.pipe: destination has no native writer")), nil)
+		destEE.Emit("error", gopurs_runtime.Box(fmt.Errorf("Node.Stream.pipe: destination has no native writer")))
 		return nil
 	}
-	p := &nativePipe{source: source, destination: destination, writer: writer, end: end, active: true}
-	p.data = gopurs_runtime.Func(func(chunk gopurs_runtime.Value) gopurs_runtime.Value { p.write(chunk); return gopurs_runtime.Value{} })
-	p.ended = gopurs_runtime.Func(func(_ gopurs_runtime.Value) gopurs_runtime.Value { p.finish(); return gopurs_runtime.Value{} })
-	p.stopped = gopurs_runtime.Func(func(_ gopurs_runtime.Value) gopurs_runtime.Value { p.stop(); return gopurs_runtime.Value{} })
-	Node_EventEmitter_GopursUnsafeOn(source, "end", p.ended, nil)
+	p := &nativePipe{
+		source:      source,
+		destination: destination,
+		sourceEE:    sourceEE,
+		destEE:      destEE,
+		writer:      writer,
+		end:         end,
+		active:      true,
+	}
+	p.data = gopurs_runtime.Func(func(chunk gopurs_runtime.Value) gopurs_runtime.Value {
+		p.write(chunk)
+		return gopurs_runtime.Value{}
+	})
+	p.ended = gopurs_runtime.Func(func(_ gopurs_runtime.Value) gopurs_runtime.Value {
+		p.finish()
+		return gopurs_runtime.Value{}
+	})
+	p.stopped = gopurs_runtime.Func(func(_ gopurs_runtime.Value) gopurs_runtime.Value {
+		p.stop()
+		return gopurs_runtime.Value{}
+	})
+	sourceEE.On("end", p.ended)
 	for _, event := range []string{"error", "close"} {
-		Node_EventEmitter_GopursUnsafeOn(source, event, p.stopped, nil)
+		sourceEE.On(event, p.stopped)
 	}
 	for _, event := range []string{"error", "close", "finish"} {
-		Node_EventEmitter_GopursUnsafeOn(destination, event, p.stopped, nil)
+		destEE.On(event, p.stopped)
 	}
-	Node_EventEmitter_GopursUnsafeEmitFn2(destination, "pipe", source, nil)
+	destEE.Emit("pipe", source)
 	// Register data last: a native file/HTTPS producer may start at this point.
 	if p.isActive() {
-		Node_EventEmitter_GopursUnsafeOn(source, "data", p.data, nil)
+		sourceEE.On("data", p.data)
 	}
 	if !p.isActive() {
 		p.detach()
@@ -200,23 +243,24 @@ func CreateNativeReadable(reader io.ReadCloser, openError error) interface{} {
 	emitter.Any = &nativeReadable{reader: reader, openError: openError, emitter: emitter}
 	return emitter
 }
+
 func (r *nativeReadable) OnListenerAdded(event string) {
 	if event == "data" {
 		r.once.Do(func() { go r.read() })
 	}
 }
+
 func (r *nativeReadable) read() {
-	boxed := gopurs_runtime.Box(r.emitter)
 	defer func() {
 		if r.openError == nil && r.reader != nil {
 			if err := r.reader.Close(); err != nil {
-				Node_EventEmitter_GopursUnsafeEmitFn2(boxed, "error", gopurs_runtime.Box(err), nil)
+				r.emitter.Emit("error", gopurs_runtime.Box(err))
 			}
 		}
-		Node_EventEmitter_GopursUnsafeEmitFn1(boxed, "close", nil)
+		r.emitter.Emit("close")
 	}()
 	if r.openError != nil {
-		Node_EventEmitter_GopursUnsafeEmitFn2(boxed, "error", gopurs_runtime.Box(r.openError), nil)
+		r.emitter.Emit("error", gopurs_runtime.Box(r.openError))
 		return
 	}
 	buffer := make([]byte, 32*1024)
@@ -224,13 +268,13 @@ func (r *nativeReadable) read() {
 		n, err := r.reader.Read(buffer)
 		if n > 0 {
 			chunk := append([]byte(nil), buffer[:n]...)
-			Node_EventEmitter_GopursUnsafeEmitFn2(boxed, "data", gopurs_runtime.Box(chunk), nil)
+			r.emitter.Emit("data", gopurs_runtime.Box(chunk))
 		}
 		if err != nil {
 			if err == io.EOF {
-				Node_EventEmitter_GopursUnsafeEmitFn1(boxed, "end", nil)
+				r.emitter.Emit("end")
 			} else {
-				Node_EventEmitter_GopursUnsafeEmitFn2(boxed, "error", gopurs_runtime.Box(err), nil)
+				r.emitter.Emit("error", gopurs_runtime.Box(err))
 			}
 			return
 		}
@@ -250,6 +294,7 @@ func CreateNativeWritable(writer io.WriteCloser, openError error) interface{} {
 	emitter.Any = &nativeWritable{writer: writer, openError: openError}
 	return emitter
 }
+
 func (w *nativeWritable) Write(data []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -261,6 +306,7 @@ func (w *nativeWritable) Write(data []byte) (int, error) {
 	}
 	return w.writer.Write(data)
 }
+
 func (w *nativeWritable) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -273,139 +319,154 @@ func (w *nativeWritable) Close() error {
 	}
 	return w.closeError
 }
+
 func UnpipeImpl(readable interface{}, writable interface{}) interface{} {
 	// General unpipe control is not implemented by this targeted pipe adapter.
 	return nil
 }
-func UnpipeAllImpl(_ interface{}) interface{} { return nil }
-func WriteableImpl(_ interface{}) interface{} { return false }
-func WriteableEndedImpl(_ interface{}) interface{} { return false }
-func WriteableCorkedImpl(_ interface{}) interface{} { return false }
-func ErroredImpl(_ interface{}) interface{} { return false }
-func WriteableFinishedImpl(_ interface{}) interface{} { return false }
+func UnpipeAllImpl(_ interface{}) interface{}              { return nil }
+func WriteableImpl(_ interface{}) interface{}              { return false }
+func WriteableEndedImpl(_ interface{}) interface{}         { return false }
+func WriteableCorkedImpl(_ interface{}) interface{}        { return false }
+func ErroredImpl(_ interface{}) interface{}                { return false }
+func WriteableFinishedImpl(_ interface{}) interface{}      { return false }
 func WriteableHighWaterMarkImpl(_ interface{}) interface{} { return 0.0 }
-func WriteableLengthImpl(_ interface{}) interface{} { return 0.0 }
-func WriteableNeedDrainImpl(_ interface{}) interface{} { return false }
+func WriteableLengthImpl(_ interface{}) interface{}        { return 0.0 }
+func WriteableNeedDrainImpl(_ interface{}) interface{}     { return false }
+
 func WriteImpl(writable interface{}, buffer interface{}) interface{} {
-    w := extractAny(writable)
-    
-    var iw io.Writer
-    if e, ok := w.(*EventEmitter); ok {
-        iw, _ = e.Any.(io.Writer)
-    } else {
-        iw, _ = w.(io.Writer)
-    }
-    
-    if iw != nil {
-        if bufVal, ok2 := buffer.(gopurs_runtime.Value); ok2 {
-            if b, ok3 := extractAny(bufVal).([]byte); ok3 {
-                iw.Write(b)
-            }
-        }
-    }
-    return nil
+	w := extractAny(writable)
+
+	var iw io.Writer
+	if e, ok := w.(*EventEmitter); ok {
+		iw, _ = e.Any.(io.Writer)
+	} else {
+		iw, _ = w.(io.Writer)
+	}
+
+	if iw != nil {
+		if bufVal, ok2 := buffer.(gopurs_runtime.Value); ok2 {
+			if b, ok3 := extractAny(bufVal).([]byte); ok3 {
+				iw.Write(b)
+			}
+		}
+	}
+	return nil
 }
+
 func WriteCbImpl(writable interface{}, buffer interface{}, cb interface{}) interface{} {
-    Node_Stream_WriteImpl(writable, buffer)
-    w := extractAny(writable)
-    if e, ok := w.(*EventEmitter); ok {
-        if ms, ok := e.Any.(*MockStream); ok {
-            if ms.Err != nil {
-                gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box(ms.Err))
-                return nil
-            }
-            if ms.Closed {
-                gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box(fmt.Errorf("write after end")))
-                return nil
-            }
-        }
-    }
-    gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box[any](nil))
-    return nil
+	WriteImpl(writable, buffer)
+	w := extractAny(writable)
+	if e, ok := w.(*EventEmitter); ok {
+		if ms, ok := e.Any.(*MockStream); ok {
+			if ms.Err != nil {
+				gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box(ms.Err))
+				return nil
+			}
+			if ms.Closed {
+				gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box(fmt.Errorf("write after end")))
+				return nil
+			}
+		}
+	}
+	gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box[any](nil))
+	return nil
 }
+
 func WriteStringImpl(writable interface{}, str interface{}, enc interface{}) interface{} {
-    w := extractAny(writable)
-    var iw io.Writer
-    if e, ok := w.(*EventEmitter); ok {
-        iw, _ = e.Any.(io.Writer)
-    } else {
-        iw, _ = w.(io.Writer)
-    }
-    if iw != nil {
-        iw.Write([]byte(gopurs_runtime.Unbox[string](str)))
-    }
-    return nil
+	w := extractAny(writable)
+	var iw io.Writer
+	if e, ok := w.(*EventEmitter); ok {
+		iw, _ = e.Any.(io.Writer)
+	} else {
+		iw, _ = w.(io.Writer)
+	}
+	if iw != nil {
+		iw.Write([]byte(gopurs_runtime.Unbox[string](str)))
+	}
+	return nil
 }
+
 func WriteStringCbImpl(writable interface{}, str interface{}, enc interface{}, cb interface{}) interface{} {
-    Node_Stream_WriteStringImpl(writable, str, enc)
-    w := extractAny(writable)
-    if e, ok := w.(*EventEmitter); ok {
-        if ms, ok := e.Any.(*MockStream); ok {
-            if ms.Err != nil {
-                gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box(ms.Err))
-                return nil
-            }
-            if ms.Closed {
-                gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box(fmt.Errorf("write after end")))
-                return nil
-            }
-        }
-    }
-    gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box[any](nil))
-    return nil
+	WriteStringImpl(writable, str, enc)
+	w := extractAny(writable)
+	if e, ok := w.(*EventEmitter); ok {
+		if ms, ok := e.Any.(*MockStream); ok {
+			if ms.Err != nil {
+				gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box(ms.Err))
+				return nil
+			}
+			if ms.Closed {
+				gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box(fmt.Errorf("write after end")))
+				return nil
+			}
+		}
+	}
+	gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box[any](nil))
+	return nil
 }
-func CorkImpl(_ interface{}) interface{} { return nil }
+
+func CorkImpl(_ interface{}) interface{}   { return nil }
 func UncorkImpl(_ interface{}) interface{} { return nil }
-func SetDefaultEncodingImpl(writable interface{}, enc interface{}) interface{} { return nil }
+func SetDefaultEncodingImpl(writable interface{}, enc interface{}) interface{} {
+	return nil
+}
+
 func EndImpl(writable interface{}) interface{} {
-    w := extractAny(writable)
-    var ic io.Closer
-    if e, ok := w.(*EventEmitter); ok {
-        ic, _ = e.Any.(io.Closer)
-        if ms, ok := e.Any.(*MockStream); ok {
-            ms.Closed = true
-        }
-        Node_EventEmitter_GopursUnsafeEmitFn1(gopurs_runtime.Box(e), "finish", nil)
-    } else {
-        ic, _ = w.(io.Closer)
-    }
-    if ic != nil {
-        ic.Close()
-    }
-    return nil
+	w := extractAny(writable)
+	var ic io.Closer
+	if e, ok := w.(*EventEmitter); ok {
+		ic, _ = e.Any.(io.Closer)
+		if ms, ok := e.Any.(*MockStream); ok {
+			ms.Closed = true
+		}
+		e.Emit("finish")
+	} else {
+		ic, _ = w.(io.Closer)
+	}
+	if ic != nil {
+		ic.Close()
+	}
+	return nil
 }
+
 func EndCbImpl(writable interface{}, cb interface{}) interface{} {
-    w := extractAny(writable)
-    var err error
-    if e, ok := w.(*EventEmitter); ok {
-        if ms, ok := e.Any.(*MockStream); ok {
-            if ms.Err != nil {
-                err = ms.Err
-            }
-        }
-    }
-    Node_Stream_EndImpl(writable)
-    if err != nil {
-        gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box(err))
-    } else {
-        gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box[any](nil))
-    }
-    return nil
+	w := extractAny(writable)
+	var err error
+	if e, ok := w.(*EventEmitter); ok {
+		if ms, ok := e.Any.(*MockStream); ok {
+			if ms.Err != nil {
+				err = ms.Err
+			}
+		}
+	}
+	EndImpl(writable)
+	if err != nil {
+		gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box(err))
+	} else {
+		gopurs_runtime.Apply(cb.(gopurs_runtime.Value), gopurs_runtime.Box[any](nil))
+	}
+	return nil
 }
+
 func DestroyImpl(stream interface{}) interface{} { return nil }
+
 func DestroyErrorImpl(stream interface{}, err interface{}) interface{} {
-    w := extractAny(stream)
-    if e, ok := w.(*EventEmitter); ok {
-        if ms, ok := e.Any.(*MockStream); ok {
-            ms.Err = fmt.Errorf("stream destroyed")
-        }
-    }
-    return nil
+	w := extractAny(stream)
+	if e, ok := w.(*EventEmitter); ok {
+		if ms, ok := e.Any.(*MockStream); ok {
+			ms.Err = fmt.Errorf("stream destroyed")
+		}
+	}
+	return nil
 }
-func ClosedImpl(stream interface{}) interface{} { return false }
-func DestroyedImpl(stream interface{}) interface{} { return false }
+
+func ClosedImpl(stream interface{}) interface{}        { return false }
+func DestroyedImpl(stream interface{}) interface{}     { return false }
 func AllowHalfOpenImpl(duplex interface{}) interface{} { return false }
-func PipelineImpl(r interface{}, arr interface{}, w interface{}, cb interface{}) interface{} { return nil }
+func PipelineImpl(r interface{}, arr interface{}, w interface{}, cb interface{}) interface{} {
+	return nil
+}
 func ReadableFromStrImpl(str interface{}, enc interface{}) interface{} { return newStream() }
-func ReadableFromBufImpl(buf interface{}) interface{} { return newStream() }
-func NewPassThrough() interface{} { return newStream() }
+func ReadableFromBufImpl(buf interface{}) interface{}                  { return newStream() }
+func NewPassThrough() interface{}                                      { return newStream() }

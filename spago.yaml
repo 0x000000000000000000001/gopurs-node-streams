@@ -1,1 +1,85 @@
-spago.go.yaml
+package:
+  name: node-streams
+  dependencies:
+    - aff
+    - arrays
+    - effect
+    - either
+    - exceptions
+    - maybe
+    - node-buffer
+    - node-event-emitter
+    - nullable
+    - prelude
+    - refs
+    - st
+    - tailrec
+    - unsafe-coerce
+  test:
+    main: Test.Main
+    dependencies:
+      - assert
+      - console
+      - partial
+      - spec
+
+workspace:
+  packageSet:
+    registry: 77.10.1
+  extraPackages:
+    aff:
+      path: "../gopurs-aff"
+    arrays:
+      path: "../gopurs-arrays"
+    assert:
+      path: "../gopurs-assert"
+    avar:
+      path: "../gopurs-avar"
+    console:
+      path: "../gopurs-console"
+    datetime:
+      path: "../gopurs-datetime"
+    effect:
+      path: "../gopurs-effect"
+    enums:
+      path: "../gopurs-enums"
+    exceptions:
+      path: "../gopurs-exceptions"
+    foldable-traversable:
+      path: "../gopurs-foldable-traversable"
+    foreign:
+      path: "../gopurs-foreign"
+    free:
+      path: "../gopurs-free"
+    functions:
+      path: "../gopurs-functions"
+    integers:
+      path: "../gopurs-integers"
+    lazy:
+      path: "../gopurs-lazy"
+    node-buffer:
+      path: "../gopurs-node-buffer"
+    node-event-emitter:
+      path: "../gopurs-node-event-emitter"
+    now:
+      path: "../gopurs-now"
+    nullable:
+      path: "../gopurs-nullable"
+    numbers:
+      path: "../gopurs-numbers"
+    partial:
+      path: "../gopurs-partial"
+    prelude:
+      path: "../gopurs-prelude"
+    refs:
+      path: "../gopurs-refs"
+    spec:
+      path: "../gopurs-spec"
+    st:
+      path: "../gopurs-st"
+    strings:
+      path: "../gopurs-strings"
+    unfoldable:
+      path: "../gopurs-unfoldable"
+    unsafe-coerce:
+      path: "../gopurs-unsafe-coerce"
